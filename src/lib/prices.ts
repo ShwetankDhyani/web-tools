@@ -7,6 +7,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { nanoid } from "nanoid";
+import { parseHTML } from "linkedom";
 import type { PriceUser, TrackedProduct } from "./price-types";
 
 export type { PriceUser, TrackedProduct };
@@ -248,50 +249,7 @@ export async function scrapeProduct(url: string): Promise<{
     if (!res.ok) {
       return { name: guessName(url), price: null, currency };
     }
-    const html = await res.text();
-    const name =
-      matchMeta(html, "og:title") ||
-      matchTag(html, "title") ||
-      guessName(url);
-
-    let price: number | null = null;
-    let detectedCurrency = currency;
-
-    const ldBlocks = [...html.matchAll(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)];
-    for (const block of ldBlocks) {
-      try {
-        const data = JSON.parse(block[1]);
-        const nodes = Array.isArray(data) ? data : [data];
-        for (const node of nodes) {
-          const offers = node.offers ?? node.Offers;
-          const offer = Array.isArray(offers) ? offers[0] : offers;
-          if (offer?.price != null) {
-            price = Number(offer.price);
-            if (offer.priceCurrency) {
-              detectedCurrency = symbolFor(offer.priceCurrency) || detectedCurrency;
-            }
-          }
-          if (node["@type"] === "Product" && node.name && name === guessName(url)) {
-            // prefer product name
-          }
-        }
-      } catch {
-        /* ignore bad JSON-LD */
-      }
-    }
-
-    if (price == null) {
-      const metaPrice =
-        matchMeta(html, "product:price:amount") ||
-        matchMeta(html, "og:price:amount");
-      if (metaPrice) price = Number(metaPrice);
-    }
-
-    return {
-      name: decodeEntities(name).slice(0, 200),
-      price: Number.isFinite(price as number) ? (price as number) : null,
-      currency: detectedCurrency,
-    };
+    return extractProduct(await res.text(), guessName(url), currency);
   } catch {
     return { name: guessName(url), price: null, currency };
   } finally {
@@ -299,21 +257,79 @@ export async function scrapeProduct(url: string): Promise<{
   }
 }
 
-function matchMeta(html: string, property: string): string | null {
-  const re = new RegExp(
-    `<meta[^>]*(?:property|name)=["']${property}["'][^>]*content=["']([^"']+)["']`,
-    "i",
+type StructuredProduct = {
+  "@graph"?: StructuredProduct[];
+  name?: unknown;
+  offers?: unknown;
+  Offers?: unknown;
+};
+
+export function extractProduct(html: string, fallbackName: string, fallbackCurrency: string) {
+  const { document } = parseHTML(html);
+  let name = (
+    document.querySelector('meta[property="og:title"], meta[name="og:title"]')?.getAttribute("content") ||
+    document.querySelector("title")?.textContent ||
+    fallbackName
+  ).trim().slice(0, 200);
+
+  for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
+    let data: StructuredProduct | StructuredProduct[];
+    try {
+      data = JSON.parse(script.textContent ?? "");
+    } catch {
+      continue;
+    }
+    const nodes = (Array.isArray(data) ? data : [data]).flatMap((node) =>
+      Array.isArray(node?.["@graph"]) ? [node, ...node["@graph"]] : [node],
+    );
+    for (const node of nodes) {
+      const offers = node?.offers ?? node?.Offers;
+      for (const offer of Array.isArray(offers) ? offers : [offers]) {
+        const amount = parsePrice(offer?.price);
+        if (amount === null) continue;
+        if (typeof node?.name === "string" && node.name.trim()) {
+          name = node.name.trim().slice(0, 200);
+        }
+        const currency = typeof offer.priceCurrency === "string" && offer.priceCurrency.trim()
+          ? symbolFor(offer.priceCurrency.trim())
+          : fallbackCurrency;
+        return { name, price: amount, currency };
+      }
+    }
+  }
+
+  const amount = document.querySelector(
+    'meta[property="product:price:amount"], meta[name="product:price:amount"], meta[property="og:price:amount"], meta[name="og:price:amount"], [itemprop="price"]',
   );
-  const re2 = new RegExp(
-    `<meta[^>]*content=["']([^"']+)["'][^>]*(?:property|name)=["']${property}["']`,
-    "i",
+  const currency = document.querySelector(
+    'meta[property="product:price:currency"], meta[name="product:price:currency"], meta[property="og:price:currency"], meta[name="og:price:currency"], [itemprop="priceCurrency"]',
   );
-  return html.match(re)?.[1] ?? html.match(re2)?.[1] ?? null;
+  const currencyCode = (currency?.getAttribute("content") || currency?.textContent)?.trim();
+  const price = parsePrice(amount?.getAttribute("content") || amount?.getAttribute("value") || amount?.textContent);
+  if (price !== null) {
+    return { name, price, currency: currencyCode ? symbolFor(currencyCode) : fallbackCurrency };
+  }
+
+  const product = document.querySelector(".product_main");
+  const displayedPrice = product?.querySelector(".price_color")?.textContent?.trim();
+  const match = displayedPrice?.match(/^([$£€₹¥])\s*(\d+(?:[.,]\d{2})?)$/);
+  if (match) {
+    const heading = product?.querySelector("h1")?.textContent?.trim();
+    return {
+      name: heading?.slice(0, 200) || name,
+      price: parsePrice(match[2].replace(",", ".")),
+      currency: match[1],
+    };
+  }
+  return { name, price: null, currency: fallbackCurrency };
 }
 
-function matchTag(html: string, tag: string): string | null {
-  const m = html.match(new RegExp(`<${tag}[^>]*>([^<]+)</${tag}>`, "i"));
-  return m?.[1]?.trim() ?? null;
+function parsePrice(value: unknown): number | null {
+  if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) {
+    return null;
+  }
+  const price = Number(value);
+  return Number.isFinite(price) && price >= 0 ? price : null;
 }
 
 function guessName(url: string): string {
@@ -335,13 +351,4 @@ function symbolFor(code: string): string {
     JPY: "¥",
   };
   return map[code.toUpperCase()] ?? code;
-}
-
-function decodeEntities(text: string): string {
-  return text
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'");
 }
